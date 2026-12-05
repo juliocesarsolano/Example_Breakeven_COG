@@ -1,8 +1,7 @@
-# src/solver.py
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Callable, Tuple, List
+from typing import Callable, List, Optional, Tuple
 
 
 @dataclass(frozen=True)
@@ -21,113 +20,96 @@ class SolveResult:
     history: Tuple[IterationPoint, ...] = ()
 
 
+def find_first_bracket(
+    f: Callable[[float], float], x_low: float, x_high: float, step: float = 0.01, max_high: float = 100.0
+) -> Optional[Tuple[float, float]]:
+    """Scan upward from x_low and return the first interval with a sign change.
+
+    Scanning (rather than only checking the end points) finds the lowest root even
+    when BV(Au) is discontinuous (recovery bins), and extends x_high if needed.
+    """
+    a = float(x_low)
+    fa = f(a)
+    hi = max(float(x_high), a + step)
+    while True:
+        x = a
+        while x < hi:
+            b = min(x + step, hi)
+            fb = f(b)
+            if fa == 0.0:
+                return (x, x)
+            if fa * fb <= 0:
+                return (x, b)
+            x, fa = b, fb
+        if hi >= max_high:
+            return None
+        a, hi = hi, min(hi * 2.0, max_high)
+
+
 def solve_bisection(
     f: Callable[[float], float],
     x_low: float,
     x_high: float,
-    tol_x: float = 1e-6,
-    tol_f: float = 1e-4,
+    tol_x: float = 1e-10,
+    tol_f: float = 1e-6,
     max_iter: int = 200,
     record_history: bool = False,
 ) -> SolveResult:
-    """Deterministic bisection root finder (robust, reproducible)."""
+    """Deterministic bisection root finder."""
     a, b = float(x_low), float(x_high)
     fa, fb = f(a), f(b)
-
     hist: List[IterationPoint] = []
 
     if fa == 0.0:
-        return SolveResult(root=a, f_root=fa, iterations=0, bracket=(a, b), history=tuple(hist))
+        return SolveResult(a, fa, 0, (a, b))
     if fb == 0.0:
-        return SolveResult(root=b, f_root=fb, iterations=0, bracket=(a, b), history=tuple(hist))
+        return SolveResult(b, fb, 0, (a, b))
     if fa * fb > 0:
         raise ValueError(f"Bisection requires sign change. f(a)={fa}, f(b)={fb}")
 
-    m = 0.5 * (a + b)
-    fm = f(m)
-
+    m, fm = a, fa
     for it in range(1, max_iter + 1):
         m = 0.5 * (a + b)
         fm = f(m)
-
         if record_history:
             hist.append(IterationPoint(it, m, fm))
-
         if abs(fm) <= tol_f or abs(b - a) <= tol_x:
-            return SolveResult(root=m, f_root=fm, iterations=it, bracket=(a, b), history=tuple(hist))
-
+            return SolveResult(m, fm, it, (float(x_low), float(x_high)), tuple(hist))
         if fa * fm < 0:
             b, fb = m, fm
         else:
             a, fa = m, fm
-
-    return SolveResult(root=m, f_root=fm, iterations=max_iter, bracket=(a, b), history=tuple(hist))
+    return SolveResult(m, fm, max_iter, (float(x_low), float(x_high)), tuple(hist))
 
 
 def solve_brent(
     f: Callable[[float], float],
     x_low: float,
     x_high: float,
-    tol_x: float = 1e-6,
-    tol_f: float = 1e-4,
+    tol_x: float = 1e-10,
+    tol_f: float = 1e-6,
     max_iter: int = 200,
     record_history: bool = False,
 ) -> SolveResult:
-    """Brent's method via SciPy brentq (robust + fast).
-
-    Notes:
-    - Requires sign change between endpoints (like bisection).
-    - SciPy enforces a minimum rtol; do NOT set rtol=0.
-    - If record_history=True, we capture the sequence of function evaluations.
-    """
-    try:
-        from scipy.optimize import brentq  # type: ignore
-    except Exception as e:
-        raise ImportError(
-            "Brent's method requires SciPy. Install with: py -m pip install scipy"
-        ) from e
+    """Brent's method via SciPy brentq."""
+    from scipy.optimize import brentq
 
     a, b = float(x_low), float(x_high)
     fa, fb = f(a), f(b)
-
     if fa == 0.0:
-        return SolveResult(root=a, f_root=fa, iterations=0, bracket=(a, b), history=())
+        return SolveResult(a, fa, 0, (a, b))
     if fb == 0.0:
-        return SolveResult(root=b, f_root=fb, iterations=0, bracket=(a, b), history=())
+        return SolveResult(b, fb, 0, (a, b))
     if fa * fb > 0:
         raise ValueError(f"Brent requires sign change. f(a)={fa}, f(b)={fb}")
 
     hist: List[IterationPoint] = []
-    call_count = 0
 
-    def f_wrapped(x: float) -> float:
-        nonlocal call_count
+    def fw(x: float) -> float:
         fx = f(x)
-        call_count += 1
         if record_history:
-            hist.append(IterationPoint(call_count, float(x), float(fx)))
+            hist.append(IterationPoint(len(hist) + 1, float(x), float(fx)))
         return fx
 
-    # SciPy minimum relative tolerance is machine-epsilon–scale; use a safe rtol.
-    # Keep xtol tied to tol_x. Use rtol = 1e-12 for deterministic-like behavior.
-    root, r = brentq(
-        f_wrapped,
-        a,
-        b,
-        xtol=float(tol_x),
-        rtol=1e-12,
-        maxiter=int(max_iter),
-        full_output=True,
-        disp=False,
-    )
-
-    f_root = f(root)
-    iters = int(getattr(r, "iterations", max_iter))
-
-    return SolveResult(
-        root=float(root),
-        f_root=float(f_root),
-        iterations=iters,
-        bracket=(a, b),
-        history=tuple(hist),
-    )
+    root, r = brentq(fw, a, b, xtol=float(tol_x), rtol=1e-14, maxiter=int(max_iter), full_output=True, disp=False)
+    return SolveResult(float(root), float(f(root)), int(r.iterations), (a, b), tuple(hist))

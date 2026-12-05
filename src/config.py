@@ -1,13 +1,17 @@
 from __future__ import annotations
+
 import copy
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, List
+
 import yaml
+
 
 def load_config(path: str | Path) -> Dict[str, Any]:
     path = Path(path)
     with path.open("r", encoding="utf-8") as f:
         return yaml.safe_load(f)
+
 
 def deep_update(base: Dict[str, Any], updates: Dict[str, Any]) -> Dict[str, Any]:
     out = copy.deepcopy(base)
@@ -18,8 +22,11 @@ def deep_update(base: Dict[str, Any], updates: Dict[str, Any]) -> Dict[str, Any]
             out[k] = v
     return out
 
-def rocktype_code(cfg: Dict[str, Any], mettype_key: str) -> str:
-    mt = cfg.get("mettypes", {})
-    if mettype_key not in mt:
-        raise KeyError(f"Unknown mettype '{mettype_key}'. Available: {list(mt.keys())}")
-    return mt[mettype_key]["rocktype_code"]
+
+def mettype_list(cfg: Dict[str, Any]) -> List[str]:
+    mts = list(cfg.get("mettypes", []))
+    known = cfg["metallurgical_models"]["flotation"]["constants_by_mettype"]
+    missing = [m for m in mts if m not in known]
+    if missing:
+        raise KeyError(f"MetTypes without flotation constants: {missing}")
+    return mts

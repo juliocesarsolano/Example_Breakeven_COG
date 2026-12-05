@@ -1,148 +1,114 @@
 # =============================================================================
-# PV CUT-OFF GRADE – GOVERNED CONSTANTS (EXCEL/BCF-ALIGNED)
+# AU BREAK-EVEN CUT-OFF GRADE - MODEL PARAMETERS
 # Break-even: Block Value (USD/t) = 0 with Ag fixed at 0 g/t
-#
-# This configuration includes:
-# - Exact flotation recovery chain (BCF)
-# - Exact sulfur-variable process cost (BCF)
-# - Full per-tonne cost stack used in the Excel Summary table
 # =============================================================================
 
 metadata:
-  workbook_source: "PV_R&R2025 _PV Block Value Calculation - By MetType.xlsx"
-  validation_script_source: "2.LTP_Costs_2025_MY_Reserve.bcf"
-  generated_on: "2025-12-13"
+  version: "2026.2"
+  generated_on: "2026-12-04"
   by: "Julio Solano A."
   unit_system: "metric"
-  notes:
-    - Cost components reflect the Excel 'Incremental Mining/TSF/Process/Closure/Sustaining' stack.
-    - Where Excel uses intermediate cells (e.g., TSF components), we store the underlying terms.
 
+# -----------------------------------------------------------------------------
+# Prices and commercial terms
+# -----------------------------------------------------------------------------
 economic_parameters:
-  metal_prices:
-    AUP1_usd_per_oz_reserve: 1500.0
-    AGP1_usd_per_oz_reserve: 21.0
-    AUP2_usd_per_oz_resource: 2000.0
-    AGP2_usd_per_oz_resource: 25.0
-    CUP1_usd_per_lb_reserve: 0.0
-    AUP2_usd_per_oz_resource: 2000.0
-    AGP2_usd_per_oz_resource: 25.0
-    CUP2_usd_per_lb_resource: 0.0
-
-  refining_transport_costs:
-    RAU1_usd_per_oz: 0.5
-    RAG1_usd_per_oz: 0.5
-    RCU1_usd_per_lb: 0.0
-
-  royalties:
-    RYT_fraction_of_net_price: 0.032
-
-  power:
-    P_usd_per_kwh: 0.0791
-
+  prices:
+    reserve:  { au_usd_per_oz: 2000.0, ag_usd_per_oz: 21.0 }
+    resource: { au_usd_per_oz: 2500.0, ag_usd_per_oz: 25.0 }
+  selling_cost_usd_per_oz: 0.5435661906809771
+  royalty_fraction: 0.032
+  power_usd_per_kwh: 0.08482294475869641
   unit_conversions:
-    Gr_Oz_g_per_oz: 31.1034768
-    Lb_Tn_lb_per_tonne: 2204.622622
+    g_per_oz: 31.1034768
 
+# -----------------------------------------------------------------------------
+# Plant configuration
+# -----------------------------------------------------------------------------
+processing:
+  throughput_mtpa: 13.5
+  flo_split_default: 0.6486      # fraction of feed to flotation; rest direct POX
+
+# -----------------------------------------------------------------------------
+# Metallurgical models
+# -----------------------------------------------------------------------------
 metallurgical_models:
-  global:
-    fact7_recovery_reduction_factor_pctpts: 1.6
-
-  pox_cil:
-    ACco_Au_gt: 5.41
-    ACco_Ag_gt: 30.0
-    gold:
-      fact1_intercept_pct: 89.0
-      fact2_slope_pct_per_gt: 0.9
-      fact3_max_pct: 93.8
-    silver:
-      fact4_intercept_pct: 72.4
-      fact5_slope_pct_per_gt: 0.19
-      fact6_max_pct: 78.1
+  pox:
+    # POX-CIL Au recovery (%): intercept + slope*grade if grade <= limit, else max
+    grade_limit_gt: 3.33
+    intercept_pct: 87.0
+    slope_pct_per_gt: 0.9
+    max_pct: 90.0
 
   flotation:
-    mass_pull:
-      MPisa_slope: 2.02
-      MPisb_intercept: 25.0
-    Tailsrec_fraction: 0.34
-
-    gold_recovery_constants_by_mettype:
+    mass_pull: { slope: 1.4, intercept: 45.0 }   # MP% = 1.4*S2 + 45
+    tails_recovery_fraction: 0.34
+    # recF% = S2*Fa + (S2/Au)*Fb + Fc/Au + Fd - reduction_pts
+    constants_by_mettype:
       mobs: { Fa: 0.586, Fb: 0.202, Fc: -7.5,  Fd: 78.25 }
       mnbs: { Fa: 0.586, Fb: 0.202, Fc: -7.5,  Fd: 78.25 }
       movc: { Fa: 0.184, Fb: 0.202, Fc: -7.5,  Fd: 93.18 }
       mnvc: { Fa: 0.184, Fb: 0.202, Fc: -7.5,  Fd: 93.18 }
       mnsp: { Fa: 0.152, Fb: 0.139, Fc: -5.18, Fd: 94.38 }
-      def:  { Fa: 0.241, Fb: 0.666, Fc: -24.62, Fd: 91.11 }
 
+  methods:
+    ltp2026:
+      label: "LTP 2026 - binned recoveries"
+      flotation_reduction_pts: 3.5
+      # Direct-POX share of the feed: 'head' = POX curve at head grade;
+      # 'concentrate' = POX curve at flotation-concentrate grade.
+      direct_pox_grade_basis: head
+      use_recovery_table: true
+    continuous:
+      label: "Continuous recovery formula"
+      flotation_reduction_pts: 0.0
+      direct_pox_grade_basis: head
+      use_recovery_table: false
+
+  # Fixed recoveries for in-situ ore below the medium-grade limit.
+  # Each entry: [flotation recovery to concentrate (fraction), POX recovery (fraction)].
+  recovery_table:
+    au_low_max_gt: 1.64       # L bins: 0 < Au < 1.64
+    au_medium_max_gt: 2.2     # MG bin: 1.64 <= Au < 2.2 (no S dependence)
+    s_bin_1_max_pct: 7.0      # L1: S < 7
+    s_bin_2_max_pct: 8.5      # L2: 7 <= S < 8.5; L3: S >= 8.5
+    flotation_scale_factor: 0.035   # deducted from the tabulated flotation recovery
+    L1: { mobs: [0.767, 0.870], mnbs: [0.767, 0.870], movc: [0.741, 0.879], mnvc: [0.741, 0.879], mnsp: [0.741, 0.879] }
+    L2: { mobs: [0.767, 0.870], mnbs: [0.767, 0.870], movc: [0.787, 0.819], mnvc: [0.787, 0.819], mnsp: [0.787, 0.819] }
+    L3: { mobs: [0.744, 0.742], mnbs: [0.744, 0.742], movc: [0.763, 0.823], mnvc: [0.763, 0.823], mnsp: [0.763, 0.823] }
+    MG: { mobs: [0.744, 0.742], mnbs: [0.744, 0.742], movc: [0.763, 0.823], mnvc: [0.763, 0.823], mnsp: [0.763, 0.823] }
+
+# -----------------------------------------------------------------------------
+# Costs (USD/t unless stated)
+# -----------------------------------------------------------------------------
 cost_parameters:
-  # --- Incremental mining cost in Excel is (Waste - Ore) on a $/t basis
   mining:
-    ore_mining_usd_per_t: 3.1974
-    waste_mining_usd_per_t: 3.6822
-    additional_mining_adjustment_usd_per_t: 0.5224  # Excel cell C170
+    ore_mining_usd_per_t: 3.242169740745302
+    waste_mining_usd_per_t: 3.714221224313671
+    # Rock sustaining capital applies to ore and waste alike and cancels out.
 
-  rehandle:
-    ore_rehandle_usd_per_t: 2.2614
+  rehandle_usd_per_t: 2.21854428619423           # per tonne of ore mined
 
   tsf:
-    tsf_ore_component_usd_per_t: 5.959  # Excel cell C165
-    tsf_waste_component_usd_per_t: 2.2480 # Excel cell C166
+    ore_usd_per_t: 5.638299144936646
+    waste_usd_per_t: 2.1270021511511157
 
-  process_variable_cost:
-    # Exact BCF polynomial; s = S_total% / 100
-    FLO_coefficients:
-      C_FLO: -1911.22
-      D_FLO: 857.27
-      E_FLO: -128.24
-      F_FLO: 11.236
-      G_FLO: 6.830
-      K_FLO: 0.0
-      L_FLO: 0.0
-      M_FLO: 794.98
-      N_FLO: 22.33
-    POX_coefficients:
-      C_POX: 301.74818
-      D_POX: -83.70399
-      E_POX: 8.3786
-      F_POX: 16.8411
-      G_POX: 8.27768
-      K_POX: 80.17873
-      L_POX: -16.7389
-      M_POX: 824.58128
-      N_POX: 31.03775
+  process_variable:
+    # $/t = C*s^4 + D*s^3 + E*s^2 + F*s + G + (K*s^3 + L*s^2 + M*s + N)*P, s = Total S% / 100
+    FLO: { C: -1911.2170016712903, D: 857.2673468105698, E: -128.23998268604, F: 11.235639187347195,
+           G: 6.830163743893841, K: 0.0, L: 0.0, M: 794.9833, N: 22.3323 }
+    POX: { C: 301.74818, D: -83.70399, E: 8.3786, F: 16.8411,
+           G: 8.27768, K: 80.17873, L: -16.7389, M: 824.58128, N: 31.03775 }
 
-  process_fixed_cost:
-    process_fixed_usd_per_t: 17.7350
+  annual_fixed:
+    process_musd_per_year: 193.69580304606288
+    power_mwh_per_year: 579013.908348961        # cost = MWh * P / 1000
+    g_and_a_musd_per_year: 47.91445337334002
+    csr_musd_per_year: 2.0641262195661843
 
-  limestone:
-    limestone_usd_per_t: 2.8267 # $/t ore processed
+  limestone_usd_per_t: 3.262651671517588
+  other_allocation_usd_per_t: -0.15             # credit
+  closure_usd_per_t: 1.4086264505596109
+  ore_sustaining_usd_per_t: 1.4644761891522418  # process sustaining + process growth
 
-  other_process_allocation:
-    allocation_usd_per_t: -0.15 # $/t ore processed
-
-  g_and_a:
-    g_and_a_usd_per_t: 3.5810
-
-  csr:
-    csr_usd_per_t: 0.1592
-
-  closure:
-    closure_usd_per_t: 1.0429
-
-  sustaining_capital:
-    ore_sustaining_usd_per_t: 0.6663
-
-  s_pct_fixed_costs:
-    coefficient: 0.0684  # Excel C202 (Sulphide Oxidised/t Processed, t/t)
-    oxidised_sulfur_terms:
-      term1: 0.0
-      term2: 0.0
-      term3: 0.0
-    # In Excel current sum(term1..term3)=0, so this component is 0.
-
-mettypes:
-  mnbs: { excel_sheet_name: "Summary", rocktype_code: "mobs" }
-  mnsp: { excel_sheet_name: "Summary", rocktype_code: "mnsp" }
-  mnvc: { excel_sheet_name: "Summary", rocktype_code: "mnvc" }
-  mobs: { excel_sheet_name: "Summary", rocktype_code: "mobs" }
-  movc: { excel_sheet_name: "Summary", rocktype_code: "movc" }
+mettypes: [mobs, mnbs, movc, mnvc, mnsp]

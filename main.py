@@ -1,711 +1,400 @@
+"""Au break-even cut-off grade - Streamlit front end."""
 from __future__ import annotations
 
 import hashlib
 import json
-from datetime import datetime
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Dict
 
 import altair as alt
+import numpy as np
 import pandas as pd
 import streamlit as st
 
-from src.config import deep_update, load_config, rocktype_code
-from src.economics import BlockInputs, compute_block_value
-from src.solver import solve_bisection, solve_brent
+from src.config import deep_update, load_config, mettype_list
+from src.cutoff import solve_cutoff
+from src.economics import BlockInputs, compute_block_value, route_label
 
+APP_VERSION = "2.0"
+CFG_PATH = Path(__file__).resolve().parent / "config" / "cutoff_params.yml"
 
-# =============================================================================
-# Page configuration
-# =============================================================================
-st.set_page_config(
-    page_title="Breakeven Cut-Off Grade (Au) by RockType",
-    layout="wide",
+COST_LABELS = {
+    "IncrementalMining": "Incremental mining",
+    "Rehandle": "Ore rehandle",
+    "IncrementalTSF": "Incremental TSF",
+    "ProcessVariable": "Process variable",
+    "ProcessFixed": "Process fixed + power",
+    "Limestone": "Limestone",
+    "OtherProcessAllocation": "Other allocations",
+    "GandA": "G&A",
+    "CSR": "CSR",
+    "Closure": "Closure",
+    "Sustaining": "Ore sustaining capital",
+}
+
+st.set_page_config(page_title="Au Cut-off Grade", page_icon=":material/analytics:", layout="wide")
+
+st.markdown(
+    """
+<style>
+.block-container {padding-top: 2rem; padding-bottom: 2rem;}
+h1 {font-weight: 650; letter-spacing: -0.02em;}
+[data-testid="stMetric"] {
+    background: #F3F5F8; border: 1px solid #E1E5EB; border-radius: 8px; padding: 0.9rem 1rem;
+}
+[data-testid="stMetricLabel"] p {font-size: 0.85rem; color: #4A5565;}
+[data-testid="stSidebar"] h3 {font-size: 0.95rem; margin-top: 0.6rem;}
+.app-footer {color: #6B7280; font-size: 0.8rem; border-top: 1px solid #E1E5EB; padding-top: 0.6rem; margin-top: 2rem;}
+</style>
+""",
+    unsafe_allow_html=True,
 )
 
-st.title("Breakeven Cut-Off Grade (Au) by RockType (with Ag grade 0.0)")
-st.caption(
-    "Optimisation methods available: Deterministic Bisection and Brent's Method "
-    "(hybrid root-finder)."
-)
-
 
 # =============================================================================
-# Helpers
+# Configuration and cached calculations
 # =============================================================================
-def _cfg_fingerprint(d: Dict[str, Any]) -> str:
-    """Stable fingerprint for caching. Does not change results."""
-    try:
-        payload = json.dumps(d, sort_keys=True, ensure_ascii=False).encode("utf-8")
-    except TypeError:
-        # Fallback: string repr; still stable enough for our use-case
-        payload = repr(d).encode("utf-8")
-    return hashlib.sha256(payload).hexdigest()
+@st.cache_data(show_spinner=False)
+def _load(path: str) -> Dict[str, Any]:
+    return load_config(path)
+
+
+@st.cache_data(show_spinner=False, max_entries=5000)
+def cutoff_cached(cfg_json: str, mt: str, s: float, s2: float, dil: float, price: float,
+                  method: str, f: float, basis: str, solver: str) -> Dict[str, Any]:
+    cfg = json.loads(cfg_json)
+    blk = BlockInputs(au_gt=0.0, s_total_pct=s, s2_pct=s2, dilution_pct=dil)
+    r = solve_cutoff(cfg, mt, blk, price, method, f, basis, solver=solver, tol_f=1e-9)
+    if r.au_cutoff_gt is None:
+        return {"cutoff": None, "message": r.message}
+    o = r.at_solution
+    return {
+        "cutoff": r.au_cutoff_gt,
+        "boundary": r.at_bin_boundary,
+        "recovery": o.au_recovery_fraction,
+        "rec_flo": o.recovery.aurec_flo_fraction,
+        "rec_pox": o.recovery.aurec_pox_fraction,
+        "rec_flot_conc": o.recovery.flot_recovery_fraction,
+        "mass_pull": o.recovery.mass_pull_pct,
+        "au_conc": o.recovery.au_concentrate_gt,
+        "source": o.recovery.source,
+        "revenue": o.revenue_usd_per_t,
+        "cost": -o.total_cost_usd_per_t,
+        "costs": {k: -v for k, v in o.cost_breakdown.items() if k != "TotalCost"},
+    }
 
 
 @st.cache_data(show_spinner=False)
-def _cached_block_value_usd_per_t(
-    cfg_fp: str,
-    cfg_run: Dict[str, Any],
-    rock: int,
-    route: str,
-    combined_frac: float,
-    au_gt: float,
-    cu_pct: float,
-    s_total_pct: float,
-    s2_pct: float,
-    dilution_pct: float,
-) -> float:
-    """
-    Cache wrapper around compute_block_value.
-    This does not change results; it only avoids repeated recomputation.
-    """
-    blk = BlockInputs(
-        au_gt=float(au_gt),
-        ag_gt=0.0,
-        cu_pct=float(cu_pct),
-        s_total_pct=float(s_total_pct),
-        s2_pct=float(s2_pct),
-        dilution_pct=float(dilution_pct),
-    )
-    out = compute_block_value(
-        cfg_run,
-        rocktype_code=rock,
-        block=blk,
-        route=route,
-        combined_flo_fraction=float(combined_frac),
-    )
-    return float(out.block_value_usd_per_t)
+def grade_curve(cfg_json: str, mt: str, s: float, s2: float, dil: float, price: float,
+                method: str, f: float, basis: str) -> pd.DataFrame:
+    cfg = json.loads(cfg_json)
+    blk = BlockInputs(au_gt=0.0, s_total_pct=s, s2_pct=s2, dilution_pct=dil)
+    rows = []
+    for au in np.round(np.arange(0.20, 4.0001, 0.01), 4):
+        o = compute_block_value(cfg, mt, replace(blk, au_gt=float(au)), price, method, f, basis)
+        rows.append({"Au (g/t)": float(au), "Recovery (%)": o.au_recovery_fraction * 100,
+                     "Block value (USD/t)": o.block_value_usd_per_t})
+    return pd.DataFrame(rows)
 
 
-def _solve_root(f, a: float, b: float, tol_f: float, max_iter: int, record_history: bool):
-    if opt_method.startswith("Bisection"):
-        return solve_bisection(
-            f,
-            a,
-            b,
-            tol_f=float(tol_f),
-            max_iter=int(max_iter),
-            record_history=bool(record_history),
-        )
-    return solve_brent(
-        f,
-        a,
-        b,
-        tol_f=float(tol_f),
-        max_iter=int(max_iter),
-        record_history=bool(record_history),
-    )
+def fmt(x: float | None, nd: int = 3, suffix: str = "") -> str:
+    return "—" if x is None else f"{x:,.{nd}f}{suffix}"
 
-
-def _bracket_root_expand_upper(f, a: float, b: float, max_expand: int, expand_mult: float):
-    """Keep your original behavior: expand only upper bound until sign change or max_expand."""
-    fa = f(a)
-    fb = f(b)
-    expand = 0
-    while fa * fb > 0 and expand < max_expand:
-        b = max(0.1, b * expand_mult)
-        fb = f(b)
-        expand += 1
-    return a, b, fa, fb, expand
-
-
-# =============================================================================
-# Sidebar – configuration and inputs
-# =============================================================================
-PROJECT_ROOT = Path(__file__).resolve().parent
-DEFAULT_CFG = PROJECT_ROOT / "config" / "cutoff_params.yml"
-
-cfg_path = st.sidebar.text_input("YAML config path", str(DEFAULT_CFG), key="cfg_path")
 
 try:
-    cfg = load_config(cfg_path)
-except Exception as e:
-    st.sidebar.error(f"Could not load config: {e}")
+    cfg = _load(str(CFG_PATH))
+    mettypes = mettype_list(cfg)
+except Exception as exc:  # startup guard
+    st.error(f"Configuration could not be loaded: {exc}")
     st.stop()
 
-# --- MetType (safe default)
-mettypes = list(cfg.get("mettypes", {}).keys())
-if not mettypes:
-    st.sidebar.error("No mettypes found in config under key: mettypes")
-    st.stop()
-
-default_mt = "movc"
-default_ix = mettypes.index(default_mt) if default_mt in mettypes else 0
-
-mettype_key = st.sidebar.selectbox(
-    "MetType",
-    options=mettypes,
-    index=default_ix,
-    key="mettype_key",
-)
-rock = rocktype_code(cfg, mettype_key)
-
-# --- Processing route
-st.sidebar.subheader("Processing Route")
-route_label = st.sidebar.radio(
-    "Route",
-    options=["FLO", "POX", "Combined FLO/POX"],
-    index=0,  # FLO default for Excel Summary parity
-    key="route_label",
-)
-
-route_token = "COMBINED" if route_label.startswith("Combined") else route_label
-st.sidebar.caption(f"Route used in calculations: {route_token}")
-
-# --- Combined split (only applicable for COMBINED)
-combined_flo_fraction = 0.60
-if route_token == "COMBINED":
-    combined_flo_fraction = st.sidebar.slider(
-        "Combined split - fraction to FLO",
-        min_value=0.0,
-        max_value=1.0,
-        value=0.60,
-        step=0.05,
-        format="%.2f",
-        key="combined_flo_fraction",
-    )
-    st.sidebar.caption(
-        f"Split: {combined_flo_fraction:.0%} FLO / {1.0 - combined_flo_fraction:.0%} POX"
-    )
-
-# --- Block inputs (editable)
-st.sidebar.subheader("Medium Stress-case Example")
-
-cu_pct = st.sidebar.number_input(
-    "Cu (%)",
-    min_value=0.0,
-    max_value=100.0,
-    value=0.089,
-    format="%.3f",
-    key="cu_pct",
-)
-
-s_total_pct = st.sidebar.number_input(
-    "Total S (%)",
-    min_value=5.244,
-    max_value=11.342,
-    value=8.707,
-    format="%.3f",
-    key="s_total_pct",
-)
-
-s2_pct = st.sidebar.number_input(
-    "S2 (%)",
-    min_value=4.758,
-    max_value=10.276,
-    value=7.140,
-    format="%.3f",
-    key="s2_pct",
-)
-
-dilution_pct = st.sidebar.number_input(
-    "Dilution (%)",
-    min_value=0.0,
-    max_value=100.0,
-    value=0.0,
-    format="%.3f",
-    key="dilution_pct",
-)
-
-# --- Reserve vs Resource context
-cutoff_context = st.sidebar.radio(
-    "Cut-off context",
-    options=[
-        "Reserve (Au price = 1500 USD/oz)",
-        "Resource (Au price = 2000 USD/oz)",
-    ],
-    index=0,
-    key="cutoff_context",
-)
-default_au_price = 1500.0 if cutoff_context.startswith("Reserve") else 2000.0
-
-# --- Session-state safe Au price handling
-if "cutoff_context_prev" not in st.session_state:
-    st.session_state["cutoff_context_prev"] = cutoff_context
-if "au_price" not in st.session_state:
-    st.session_state["au_price"] = default_au_price
-
-if cutoff_context != st.session_state["cutoff_context_prev"]:
-    st.session_state["au_price"] = default_au_price
-    st.session_state["cutoff_context_prev"] = cutoff_context
-
-# --- Scenario overrides
-st.sidebar.subheader("Scenario Overrides")
-au_price = st.sidebar.number_input(
-    "Au price (USD/oz)",
-    step=10.0,
-    key="au_price",
-)
-
-power = st.sidebar.number_input(
-    "Power cost P (USD/kWh)",
-    value=float(cfg["economic_parameters"]["power"]["P_usd_per_kwh"]),
-    format="%.5f",
-    key="power_cost",
-)
-royalty = st.sidebar.number_input(
-    "Royalty RYT (fraction)",
-    value=float(cfg["economic_parameters"]["royalties"]["RYT_fraction_of_net_price"]),
-    format="%.4f",
-    key="royalty_fraction",
-)
-
-# --- Output precision
-st.sidebar.subheader("Output Precision")
-st.sidebar.write("Full precision (fixed)")
-
-# --- Optimization method
-st.sidebar.subheader("Optimization Method")
-opt_method = st.sidebar.radio(
-    "Root finder",
-    options=["Bisection (deterministic)", "Brent (hybrid)"],
-    index=1,
-    key="opt_method",
-)
-
-# --- Apply overrides (same semantics as your current version)
-cfg_run = deep_update(
-    cfg,
-    {
-        "economic_parameters": {
-            "metal_prices": {"AUP1_usd_per_oz_reserve": au_price},
-            "power": {"P_usd_per_kwh": power},
-            "royalties": {"RYT_fraction_of_net_price": royalty},
-        }
-    },
-)
-
-cfg_fp = _cfg_fingerprint(cfg_run)
+methods = cfg["metallurgical_models"]["methods"]
+method_keys = list(methods)
+prices = cfg["economic_parameters"]["prices"]
+default_split = float(cfg["processing"]["flo_split_default"])
 
 # =============================================================================
-# Read-only reference panel
+# Sidebar
 # =============================================================================
-st.sidebar.divider()
-show_ref = st.sidebar.checkbox("Show Reference Parameters (read-only)", value=True, key="show_ref")
+with st.sidebar:
+    st.markdown("### Scenario")
+    context = st.segmented_control(
+        "Classification", ["reserve", "resource"], default="reserve",
+        format_func=str.capitalize, key="context",
+    ) or "reserve"
+    if st.session_state.get("context_prev") != context:
+        st.session_state["au_price"] = float(prices[context]["au_usd_per_oz"])
+        st.session_state["context_prev"] = context
+    au_price = st.number_input("Au price (USD/oz)", min_value=100.0, step=50.0, key="au_price")
 
-if show_ref:
-    st.sidebar.subheader("Reference Parameters (from YAML)")
+    st.markdown("### Block")
+    mettype = st.selectbox("MetType", mettypes, index=mettypes.index("movc") if "movc" in mettypes else 0,
+                           key="mettype")
+    c1, c2 = st.columns(2)
+    s_total = c1.number_input("Total S (%)", 0.0, 30.0, 9.10, 0.1, format="%.2f", key="s_total")
+    s2 = c2.number_input("S2 (%)", 0.0, 30.0, 7.92, 0.1, format="%.2f", key="s2")
+    dilution = st.number_input("Dilution (%)", 0.0, 50.0, 0.0, 0.5, format="%.2f", key="dilution")
+    if s2 > s_total:
+        st.warning("S2 exceeds Total S.")
 
-    try:
-        cfg_bytes = Path(cfg_path).read_bytes()
-        cfg_sha256 = hashlib.sha256(cfg_bytes).hexdigest()
-    except Exception:
-        cfg_sha256 = "N/A"
+    st.markdown("### Processing")
+    route = st.segmented_control(
+        "Route", ["Flotation", "Blend", "Direct POX"], default="Blend", key="route"
+    ) or "Blend"
+    if route == "Blend":
+        pct = st.slider("Feed to flotation (%)", 0.0, 100.0, round(default_split * 100, 2), 0.01, format="%.2f",
+                        help="The remainder of the feed is processed by direct POX.", key="flo_pct")
+        flo_fraction = pct / 100.0
+    else:
+        flo_fraction = 1.0 if route == "Flotation" else 0.0
+    method = st.selectbox("Recovery model", method_keys, format_func=lambda k: methods[k]["label"], key="method")
 
-    st.sidebar.caption(f"Config file: {cfg_path}")
-    st.sidebar.caption(f"Loaded: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
-    st.sidebar.caption(f"SHA-256: {cfg_sha256}")
+    st.markdown("### Economics")
+    power = st.number_input("Power (USD/kWh)", 0.0, 1.0,
+                            float(cfg["economic_parameters"]["power_usd_per_kwh"]), 0.001, format="%.4f",
+                            key="power")
+    royalty_pct = st.number_input("Royalty (%)", 0.0, 50.0,
+                                  float(cfg["economic_parameters"]["royalty_fraction"]) * 100, 0.1, format="%.2f",
+                                  key="royalty")
 
-    econ = cfg_run["economic_parameters"]
-    st.sidebar.markdown("**Economic Assumptions**")
-    st.sidebar.write(f"AUP1: {econ['metal_prices']['AUP1_usd_per_oz_reserve']:.2f} USD/oz")
-    st.sidebar.write(f"RAU1: {econ['refining_transport_costs']['RAU1_usd_per_oz']:.2f} USD/oz")
-    st.sidebar.write(f"AUP2: {econ['metal_prices']['AUP2_usd_per_oz_resource']:.2f} USD/oz")
-    st.sidebar.write(f"Royalty: {econ['royalties']['RYT_fraction_of_net_price'] * 100:.3f} %")
-    st.sidebar.write(f"Power: {econ['power']['P_usd_per_kwh']:.5f} USD/kWh")
-    st.sidebar.write("Ag grade fixed: 0.0 g/t")
+    with st.expander("Advanced settings"):
+        basis = st.radio(
+            "Direct-POX recovery basis", ["head", "concentrate"],
+            format_func=lambda k: "Head grade" if k == "head" else "Concentrate grade",
+            help="Grade used in the POX recovery curve for the direct-POX share of the feed.",
+            key="basis",
+        )
+        solver = st.radio("Root finder", ["brent", "bisection"], format_func=str.capitalize, key="solver")
 
-    st.sidebar.markdown("**Block Inputs (current values)**")
-    st.sidebar.write(f"Cu: {cu_pct:.3f} %")
-    st.sidebar.write(f"Total S: {s_total_pct:.3f} %")
-    st.sidebar.write(f"S2: {s2_pct:.3f} %")
-    st.sidebar.write(f"Dilution: {dilution_pct:.3f} %")
+cfg_run = deep_update(cfg, {"economic_parameters": {
+    "power_usd_per_kwh": float(power), "royalty_fraction": float(royalty_pct) / 100.0}})
+cfg_json = json.dumps(cfg_run, sort_keys=True)
 
+
+def run(mt: str, meth: str | None = None, f: float | None = None, price: float | None = None) -> Dict[str, Any]:
+    return cutoff_cached(
+        cfg_json, mt, float(s_total), float(s2), float(dilution),
+        float(au_price if price is None else price), meth or method,
+        float(flo_fraction if f is None else f), basis, solver,
+    )
+
+
+# =============================================================================
 # Header
-if route_token == "COMBINED":
-    st.subheader(
-        f'MetType Selected: "{mettype_key}" | Route: COMBINED '
-        f'({combined_flo_fraction:.0%} FLO / {1.0 - combined_flo_fraction:.0%} POX)'
+# =============================================================================
+st.title("Au Break-even Cut-off Grade")
+st.markdown(
+    "Calculates the gold grade at which a block's net revenue equals its ore processing cost, "
+    "by MetType, processing route and sulphur content."
+)
+st.caption(
+    f"{context.capitalize()} · Au {au_price:,.0f} USD/oz · {mettype} · {route_label(flo_fraction)} · "
+    f"{methods[method]['label']}"
+)
+
+res = run(mettype)
+
+tab_main, tab_mt, tab_sens, tab_method = st.tabs(["Cut-off", "By MetType", "Sensitivity", "Methodology"])
+
+# =============================================================================
+# Cut-off
+# =============================================================================
+with tab_main:
+    if res["cutoff"] is None:
+        st.error("No break-even grade found for the current inputs. " + res.get("message", ""))
+    else:
+        k1, k2, k3, k4 = st.columns(4)
+        k1.metric("Au cut-off grade", fmt(res["cutoff"], 3, " g/t"))
+        k2.metric("Au recovery at cut-off", fmt(res["recovery"] * 100, 1, " %"))
+        k3.metric("Total ore cost", fmt(res["cost"], 2, " USD/t"))
+        k4.metric("Net revenue at cut-off", fmt(res["revenue"], 2, " USD/t"))
+        if res["boundary"]:
+            st.info("The cut-off falls on a recovery-bin limit, where block value changes in a step.")
+
+        left, right = st.columns([3, 2], gap="large")
+        with left:
+            st.markdown("##### Ore cost breakdown (USD/t)")
+            dfc = pd.DataFrame(
+                [{"Component": COST_LABELS.get(k, k), "USD/t": v} for k, v in res["costs"].items()]
+            ).sort_values("USD/t", ascending=False)
+            bars = alt.Chart(dfc).mark_bar(cornerRadiusEnd=2).encode(
+                x=alt.X("USD/t:Q", title="USD/t (negative = credit)"),
+                y=alt.Y("Component:N", sort=None, title=None),
+                color=alt.condition(alt.datum["USD/t"] < 0, alt.value("#7FA7C9"), alt.value("#1F4E79")),
+                tooltip=["Component", alt.Tooltip("USD/t:Q", format=",.3f")],
+            )
+            st.altair_chart(bars.properties(height=330))
+        with right:
+            st.markdown("##### Recovery at cut-off")
+            detail = pd.DataFrame([
+                ("Recovery basis", res["source"].replace("table", "bin").capitalize()),
+                ("Flotation route recovery", fmt(res["rec_flo"] * 100, 2, " %")),
+                ("Direct POX recovery", fmt(res["rec_pox"] * 100, 2, " %")),
+                ("Flotation recovery to concentrate", fmt(res["rec_flot_conc"] * 100, 2, " %")),
+                ("Mass pull", fmt(res["mass_pull"], 2, " %")),
+                ("Concentrate grade", fmt(res["au_conc"], 3, " g/t")),
+            ], columns=["Item", "Value"])
+            st.dataframe(detail, hide_index=True, width="stretch")
+
+# =============================================================================
+# By MetType
+# =============================================================================
+with tab_mt:
+    blend_f = flo_fraction if 0.0 < flo_fraction < 1.0 else default_split
+    routes = {"Flotation": 1.0, f"Blend {blend_f:.2%}": blend_f, "Direct POX": 0.0}
+    rows = []
+    for mt in mettypes:
+        for rname, f in routes.items():
+            r = run(mt, f=f)
+            ok = r["cutoff"] is not None
+            rows.append({
+                "MetType": mt, "Route": rname,
+                "Cut-off (g/t)": r["cutoff"],
+                "Recovery (%)": r["recovery"] * 100 if ok else None,
+                "Ore cost (USD/t)": r["cost"] if ok else None,
+            })
+    dmt = pd.DataFrame(rows)
+
+    chart = alt.Chart(dmt.dropna()).mark_bar().encode(
+        x=alt.X("MetType:N", title=None, sort=mettypes),
+        xOffset=alt.XOffset("Route:N", sort=list(routes)),
+        y=alt.Y("Cut-off (g/t):Q"),
+        color=alt.Color("Route:N", sort=list(routes),
+                        scale=alt.Scale(domain=list(routes), range=["#1F4E79", "#4F81B0", "#A9C4DE"]),
+                        legend=alt.Legend(orient="top", title=None)),
+        tooltip=["MetType", "Route", alt.Tooltip("Cut-off (g/t):Q", format=".3f"),
+                 alt.Tooltip("Recovery (%):Q", format=".1f")],
     )
-else:
-    st.subheader(f'MetType Selected: "{mettype_key}" | Route: {route_token}')
+    st.altair_chart(chart.properties(height=320))
+
+    wide = dmt.pivot(index="MetType", columns="Route", values="Cut-off (g/t)")[list(routes)].reindex(mettypes)
+    st.dataframe(
+        wide.reset_index(), hide_index=True, width="stretch",
+        column_config={c: st.column_config.NumberColumn(c, format="%.3f g/t") for c in routes},
+    )
+
+    with st.expander("Full results"):
+        st.dataframe(
+            dmt, hide_index=True, width="stretch",
+            column_config={
+                "Cut-off (g/t)": st.column_config.NumberColumn(format="%.4f"),
+                "Recovery (%)": st.column_config.NumberColumn(format="%.2f"),
+                "Ore cost (USD/t)": st.column_config.NumberColumn(format="%.2f"),
+            },
+        )
+
+    with st.expander("Recovery model comparison"):
+        comp = []
+        for mt in mettypes:
+            row = {"MetType": mt}
+            for mk in method_keys:
+                row[methods[mk]["label"]] = run(mt, meth=mk)["cutoff"]
+            comp.append(row)
+        st.caption(f"Route: {route_label(flo_fraction)}")
+        st.dataframe(
+            pd.DataFrame(comp), hide_index=True, width="stretch",
+            column_config={methods[mk]["label"]: st.column_config.NumberColumn(format="%.3f g/t")
+                           for mk in method_keys},
+        )
+
+    st.download_button(
+        "Download results (CSV)",
+        dmt.assign(Classification=context, Au_price_usd_oz=au_price, Total_S_pct=s_total, S2_pct=s2,
+                   Dilution_pct=dilution, Power_usd_kwh=power, Royalty_pct=royalty_pct,
+                   Recovery_model=methods[method]["label"]).to_csv(index=False).encode("utf-8"),
+        file_name=f"au_cutoff_{context}_{au_price:.0f}.csv",
+        mime="text/csv",
+    )
 
 # =============================================================================
-# Explanation
+# Sensitivity
 # =============================================================================
-with st.expander("Overview of Break-even Cut-off Grade Method", expanded=True):
+with tab_sens:
+    c1, c2 = st.columns(2, gap="large")
+    with c1:
+        st.markdown("##### Cut-off vs Au price")
+        dp = pd.DataFrame([{"Au price (USD/oz)": p, "Cut-off (g/t)": run(mettype, price=float(p))["cutoff"]}
+                           for p in np.arange(1500.0, 3500.01, 100.0)]).dropna()
+        line = alt.Chart(dp).mark_line(point=True, color="#1F4E79").encode(
+            x=alt.X("Au price (USD/oz):Q", scale=alt.Scale(zero=False)),
+            y=alt.Y("Cut-off (g/t):Q", scale=alt.Scale(zero=False)),
+            tooltip=[alt.Tooltip("Au price (USD/oz):Q", format=",.0f"), alt.Tooltip("Cut-off (g/t):Q", format=".3f")],
+        )
+        here = alt.Chart(pd.DataFrame({"x": [au_price]})).mark_rule(color="#C0392B", strokeDash=[4, 4]).encode(x="x:Q")
+        st.altair_chart((line + here).properties(height=300))
+    with c2:
+        st.markdown("##### Cut-off vs feed to flotation")
+        dfg = pd.DataFrame([{"Feed to flotation (%)": f * 100, "Cut-off (g/t)": run(mettype, f=float(f))["cutoff"]}
+                            for f in np.round(np.arange(0.0, 1.0001, 0.05), 4)]).dropna()
+        line2 = alt.Chart(dfg).mark_line(point=True, color="#1F4E79").encode(
+            x="Feed to flotation (%):Q",
+            y=alt.Y("Cut-off (g/t):Q", scale=alt.Scale(zero=False)),
+            tooltip=[alt.Tooltip("Feed to flotation (%):Q", format=".0f"),
+                     alt.Tooltip("Cut-off (g/t):Q", format=".3f")],
+        )
+        here2 = alt.Chart(pd.DataFrame({"x": [flo_fraction * 100]})).mark_rule(
+            color="#C0392B", strokeDash=[4, 4]).encode(x="x:Q")
+        st.altair_chart((line2 + here2).properties(height=300))
+
+    st.markdown("##### Recovery and block value vs Au grade")
+    dc = grade_curve(cfg_json, mettype, float(s_total), float(s2), float(dilution), float(au_price),
+                     method, float(flo_fraction), basis)
+    base = alt.Chart(dc).encode(x=alt.X("Au (g/t):Q"))
+    rec_c = base.mark_line(color="#1F4E79").encode(
+        y=alt.Y("Recovery (%):Q", scale=alt.Scale(zero=False)),
+        tooltip=[alt.Tooltip("Au (g/t):Q", format=".2f"), alt.Tooltip("Recovery (%):Q", format=".2f")])
+    bv_c = base.mark_line(color="#1F4E79").encode(
+        y="Block value (USD/t):Q",
+        tooltip=[alt.Tooltip("Au (g/t):Q", format=".2f"), alt.Tooltip("Block value (USD/t):Q", format=".2f")])
+    zero = alt.Chart(pd.DataFrame({"y": [0.0]})).mark_rule(color="#9CA3AF").encode(y="y:Q")
+    c3, c4 = st.columns(2, gap="large")
+    c3.altair_chart(rec_c.properties(height=260))
+    c4.altair_chart((bv_c + zero).properties(height=260))
+
+# =============================================================================
+# Methodology
+# =============================================================================
+with tab_method:
+    t = cfg["metallurgical_models"]["recovery_table"]
+    fl = cfg["metallurgical_models"]["flotation"]
     st.markdown(
-        r"""
-**Break-even cut-off grade method.**  
-For each *MetType*, the gold cut-off grade \(Au_{CO}\) is defined as the grade for which:
+        f"""
+**Break-even condition.** The cut-off is the Au grade at which block value is zero, with Ag set to 0 g/t:
 
-\[
-BV(Au │ MetType, Route, S, S2, Dilution, ...) = 0
-\]
+`Block value = Au / 31.1035 × Recovery × (Price − Selling cost) × (1 − Royalty) − Ore cost`
 
-\[
-BV = Revenue(Au) - Tot. Costs (absolute)
-\]
+**Ore cost (USD/t).** Incremental mining and TSF (ore relative to waste), ore rehandle, process variable cost as
+a function of Total S, process fixed and power, limestone, other allocations, G&A, CSR, closure and ore
+sustaining capital. Annual fixed costs are spread over {cfg['processing']['throughput_mtpa']} Mtpa.
 
-Silver grade is fixed at **0.0 g/t** to isolate the Au-driven break-even condition.
+**Processing route.** A share of the feed is floated (concentrate to POX, flotation tails recovery
+{fl['tails_recovery_fraction']:.0%}) and the remainder goes to direct POX. Recoveries and costs are weighted by
+that share.
 
-**Processing routes supported:**
-- **FLO**: flotation recovery chain and FLO cost stack
-- **POX**: POX–CIL recovery and POX cost stack
-- **Combined FLO/POX**: linear blend (Default: 60% FLO / 40% POX) of recoveries and costs
+**Recovery models.**
+- *{methods['ltp2026']['label']}*: below {t['au_medium_max_gt']} g/t Au, recoveries are set by grade and sulphur bins
+  (Total S < {t['s_bin_1_max_pct']} %, {t['s_bin_1_max_pct']}–{t['s_bin_2_max_pct']} %, ≥ {t['s_bin_2_max_pct']} %);
+  above it, the flotation recovery formula applies.
+- *{methods['continuous']['label']}*: flotation recovery formula over the full grade range.
 
-**Optimisation methods:**
-- **Bisection**: deterministic and robust
-- **Brent**: hybrid method, behaviour similar to Excel Goal Seek
+**Solution.** The lowest grade with a sign change in block value is bracketed and solved with Brent's
+method or bisection.
+
+Results are planning scenarios and do not replace the approved cut-off grades.
 """
     )
 
 # =============================================================================
-# Tabs
+# Footer
 # =============================================================================
-tab_solver, tab_summary = st.tabs(["Cut-off Solver", "Summary Table by MetType"])
-
-
-# =============================================================================
-# Cut-off solver tab
-# =============================================================================
-with tab_solver:
-    col1, col2 = st.columns([1, 1])
-
-    with col1:
-        st.markdown("### Solve cut-off Au (g/t)")
-        x_low = st.number_input("Initial Au low (g/t)", value=0.0, step=0.1, key="x_low")
-        x_high = st.number_input("Initial Au high (g/t)", value=20.0, step=0.5, key="x_high")
-        tol_f = st.number_input("Tolerance |BV| ($/t)", value=1e-4, format="%.1e", key="tol_f")
-        max_iter = st.number_input("Max iterations", value=200, step=10, key="max_iter")
-
-        if st.button("Calculate cut-off", key="btn_calc_cutoff"):
-            base_block = BlockInputs(
-                au_gt=0.0,
-                ag_gt=0.0,
-                cu_pct=cu_pct,
-                s_total_pct=s_total_pct,
-                s2_pct=s2_pct,
-                dilution_pct=dilution_pct,
-            )
-
-            def f(au_gt: float) -> float:
-                return _cached_block_value_usd_per_t(
-                    cfg_fp=cfg_fp,
-                    cfg_run=cfg_run,
-                    rock=rock,
-                    route=route_token,
-                    combined_frac=combined_flo_fraction,
-                    au_gt=float(au_gt),
-                    cu_pct=cu_pct,
-                    s_total_pct=s_total_pct,
-                    s2_pct=s2_pct,
-                    dilution_pct=dilution_pct,
-                )
-
-            a, b = float(x_low), float(x_high)
-            a, b, fa, fb, _ = _bracket_root_expand_upper(f, a, b, max_expand=20, expand_mult=1.5)
-
-            if fa * fb > 0:
-                st.error(
-                    "Could not bracket a root. Increase upper bound or review inputs. "
-                    f"f({a:.3f})={fa:.6f}, f({b:.3f})={fb:.6f}"
-                )
-            else:
-                res = _solve_root(
-                    f,
-                    a,
-                    b,
-                    tol_f=float(tol_f),
-                    max_iter=int(max_iter),
-                    record_history=True,
-                )
-
-                st.success(f"Au cut-off = {res.root:.3f} g/t (BV = {res.f_root:.5f} $/t)")
-
-                # Compute full output at solution (no caching here; unchanged behavior)
-                blk_star = BlockInputs(**{**base_block.__dict__, "au_gt": float(res.root)})
-                out = compute_block_value(
-                    cfg_run,
-                    rocktype_code=rock,
-                    block=blk_star,
-                    route=route_token,
-                    combined_flo_fraction=combined_flo_fraction,
-                )
-
-                st.dataframe(
-                    pd.DataFrame(
-                        [
-                            {
-                                "Route": out.route_used,
-                                "Au_diluted_gpt": out.au_gt_diluted,
-                                "Au_recovery_fraction": out.au_recovery_fraction,
-                                "Revenue_usd_per_t": out.revenue_usd_per_t,
-                                "TotalCost_usd_per_t": out.total_cost_usd_per_t,
-                                "BlockValue_usd_per_t": out.block_value_usd_per_t,
-                            }
-                        ]
-                    ),
-                    use_container_width=True,
-                )
-
-                st.markdown("#### Cost Breakdown (USD/t)")
-                st.dataframe(pd.DataFrame([out.cost_breakdown]), use_container_width=True)
-
-                # =============================================================
-                # Plots (must be inside the button-click branch)
-                # =============================================================
-                st.markdown("#### Convergence Plot (Block Value vs Iteration)")
-
-                hist = getattr(res, "history", None) or getattr(res, "iterations", None)
-
-                def _to_float(v):
-                    try:
-                        return float(v)
-                    except Exception:
-                        return None
-
-                rows = []
-
-                if not hist:
-                    st.info(
-                        "No solver iteration history available to plot. "
-                        "Ensure `record_history=True` and that the solver returns `history` (or `iterations`)."
-                    )
-                else:
-                    for i, h in enumerate(hist):
-                        it = None
-                        xh = None
-                        fh = None
-
-                        # 1) IterationPoint-like object with attributes
-                        if hasattr(h, "x") and hasattr(h, "fx"):
-                            xh = _to_float(getattr(h, "x", None))
-                            fh = _to_float(getattr(h, "fx", None))
-                            it = getattr(h, "iteration", None)
-                            it = int(it) if it is not None else (i + 1)
-
-                        # 2) Dict-like
-                        elif isinstance(h, dict):
-                            xh = _to_float(h.get("x", h.get("root", h.get("mid", None))))
-                            fh = _to_float(h.get("fx", h.get("f", h.get("f_x", None))))
-                            it = h.get("iteration", None)
-                            it = int(it) if it is not None else (i + 1)
-
-                        # 3) Tuple/list fallback
-                        else:
-                            try:
-                                seq = list(h)
-                                if len(seq) == 2:
-                                    xh = _to_float(seq[0])
-                                    fh = _to_float(seq[1])
-                                    it = i + 1
-                                elif len(seq) >= 3:
-                                    it = int(seq[0]) if str(seq[0]).isdigit() else (i + 1)
-                                    xh = _to_float(seq[1])
-                                    fh = _to_float(seq[2])
-                            except Exception:
-                                pass
-
-                        if it is not None and fh is not None:
-                            rows.append({"iter": int(it), "Au_gpt": xh, "BV_usd_per_t": float(fh)})
-
-                    if not rows:
-                        with st.expander("Debug: solver history sample"):
-                            st.write("History type:", type(hist))
-                            st.write("First item type:", type(hist[0]) if len(hist) else None)
-                            st.write("First item value:", hist[0] if len(hist) else None)
-                        st.error("Iteration history exists, but it could not be parsed into (iteration, BV).")
-                    else:
-                        df_hist = pd.DataFrame(rows).sort_values("iter")
-
-                        bv_iter_chart = (
-                            alt.Chart(df_hist)
-                            .mark_line(point=True)
-                            .encode(
-                                x=alt.X("iter:Q", title="Iteration"),
-                                y=alt.Y("BV_usd_per_t:Q", title="Block Value (USD/t)"),
-                                tooltip=[
-                                    alt.Tooltip("iter:Q", title="Iteration"),
-                                    alt.Tooltip("Au_gpt:Q", title="Au (g/t)", format=",.6f"),
-                                    alt.Tooltip("BV_usd_per_t:Q", title="BV (USD/t)", format=",.6f"),
-                                ],
-                            )
-                        )
-
-                        zero_rule = alt.Chart(pd.DataFrame({"y": [0.0]})).mark_rule().encode(y="y:Q")
-
-                        st.altair_chart(
-                            (bv_iter_chart + zero_rule).properties(height=320),
-                            use_container_width=True,
-                        )
-
-    with col2:
-        st.markdown(
-            """
-            **About this Web App**
-            
-            - Developed by **Julio César Solano Arroyo**  
-              Mineral Resource Superintendent  
-              *Development date: 13 December 2025*
-
-            - Application designed to compute **breakeven Au cut-off grades** by MetType using a
-              **deterministic economic block-value framework**.
-
-            - Fully aligned with **official LTP cost scripts** and the **LTP "Excel" methodology**,
-              ensuring numerical parity under equivalent assumptions.
-
-            - Supports multiple **processing routes**: FLO, POX, and a **user-defined Combined FLO/POX split**.
-
-            - Recovery models and cost stacks are **route-dependent** and sourced directly from
-              validated metallurgical and cost parameter sets.
-
-            - Implements **Brent's Method** and **Bisection** for robust root-finding,
-              analogous to Excel Goal Seek but fully deterministic.
-
-            - All calculations are performed using **full floating-point precision**;
-              no intermediate rounding is applied during optimisation.
-
-            - Economic inputs (metal prices, royalties, power) are centrally governed via **YAML configuration**
-              and scenario overrides are explicitly logged.
-
-            - Block-level variables (S%, S2%, dilution, Cu%) are treated as **explicit block descriptors**,
-              ensuring transparency and reproducibility.
-
-            - Designed for **technical governance**, traceability, and extension to future resource/reserve
-              scenarios and processing configurations.
-            """
-        )
-
-# =============================================================================
-# Summary table tab
-# =============================================================================
-with tab_summary:
-    st.markdown("### Summary Tables by MetType (FLO 100% and POX 100%)")
-    st.write("Break-even Au cut-off and Au recovery at cut-off for each MetType.")
-
-    if st.button("Run Summary (FLO & POX)", key="btn_run_summary_flo_pox"):
-        base_block = BlockInputs(
-            au_gt=0.0,
-            ag_gt=0.0,
-            cu_pct=cu_pct,
-            s_total_pct=s_total_pct,
-            s2_pct=s2_pct,
-            dilution_pct=dilution_pct,
-        )
-
-        def run_table_for_route(route_fixed: str) -> pd.DataFrame:
-            results = []
-
-            for mt in cfg["mettypes"].keys():
-                rock_mt = rocktype_code(cfg, mt)
-
-                # Use cached BV calls for fast root finding
-                def f_mt(au_gt: float) -> float:
-                    return _cached_block_value_usd_per_t(
-                        cfg_fp=cfg_fp,
-                        cfg_run=cfg_run,
-                        rock=rock_mt,
-                        route=route_fixed,
-                        combined_frac=1.0,  # irrelevant when route is FLO/POX
-                        au_gt=float(au_gt),
-                        cu_pct=cu_pct,
-                        s_total_pct=s_total_pct,
-                        s2_pct=s2_pct,
-                        dilution_pct=dilution_pct,
-                    )
-
-                # Bracket root (same behavior: expand upper bound)
-                a, b = 0.0, 5.0
-                a, b, fa, fb, _ = _bracket_root_expand_upper(
-                    f_mt, a, b, max_expand=25, expand_mult=1.5
-                )
-
-                if fa * fb > 0:
-                    results.append(
-                        {
-                            "MetType": mt,
-                            "Route": route_fixed,
-                            "Au_cutoff_gpt": None,
-                            "Au_recovery_at_cutoff_pct": None,
-                        }
-                    )
-                    continue
-
-                # Solve cut-off
-                res = _solve_root(
-                    f_mt,
-                    a,
-                    b,
-                    tol_f=1e-4,
-                    max_iter=250,
-                    record_history=False,
-                )
-                au_co = float(res.root)
-
-                # Evaluate full output at the solution to get recovery (no caching; deterministic)
-                blk_star = BlockInputs(**{**base_block.__dict__, "au_gt": au_co})
-                out_star = compute_block_value(
-                    cfg_run,
-                    rocktype_code=rock_mt,
-                    block=blk_star,
-                    route=route_fixed,
-                    combined_flo_fraction=1.0,
-                )
-
-                results.append(
-                    {
-                        "MetType": mt,
-                        "Route": route_fixed,
-                        "Au_cutoff_gpt": round(au_co, 3),
-                        "Au_recovery_at_cutoff_pct": round(
-                            float(out_star.au_recovery_fraction) * 100.0, 2
-                        ),
-                    }
-                )
-
-            return pd.DataFrame(results)
-
-        df_flo = run_table_for_route("FLO")
-        df_pox = run_table_for_route("POX")
-
-        # ---- FLO table + chart
-        st.markdown("#### FLO 100%")
-        st.dataframe(df_flo, use_container_width=True)
-
-        if df_flo["Au_cutoff_gpt"].notna().any():
-            st.info(
-                f"FLO range: {df_flo['Au_cutoff_gpt'].min():.3f} g/t – "
-                f"{df_flo['Au_cutoff_gpt'].max():.3f} g/t"
-            )
-
-        df_flo_plot = df_flo.dropna(subset=["Au_cutoff_gpt"]).copy()
-        if not df_flo_plot.empty:
-            st.markdown("##### Plot: FLO Au cut-off by MetType")
-            chart_flo = (
-                alt.Chart(df_flo_plot)
-                .mark_bar()
-                .encode(
-                    x=alt.X("MetType:N", sort=None, title="MetType"),
-                    y=alt.Y("Au_cutoff_gpt:Q", title="Au cut-off (g/t)"),
-                    tooltip=["MetType:N", "Au_cutoff_gpt:Q", "Au_recovery_at_cutoff_pct:Q"],
-                )
-            )
-            st.altair_chart(chart_flo.properties(height=280), use_container_width=True)
-
-        # ---- POX table + chart
-        st.markdown("#### POX 100%")
-        st.dataframe(df_pox, use_container_width=True)
-
-        if df_pox["Au_cutoff_gpt"].notna().any():
-            st.info(
-                f"POX range: {df_pox['Au_cutoff_gpt'].min():.3f} g/t – "
-                f"{df_pox['Au_cutoff_gpt'].max():.3f} g/t"
-            )
-
-        df_pox_plot = df_pox.dropna(subset=["Au_cutoff_gpt"]).copy()
-        if not df_pox_plot.empty:
-            st.markdown("##### Plot: POX Au cut-off by MetType")
-            chart_pox = (
-                alt.Chart(df_pox_plot)
-                .mark_bar()
-                .encode(
-                    x=alt.X("MetType:N", sort=None, title="MetType"),
-                    y=alt.Y("Au_cutoff_gpt:Q", title="Au cut-off (g/t)"),
-                    tooltip=["MetType:N", "Au_cutoff_gpt:Q", "Au_recovery_at_cutoff_pct:Q"],
-                )
-            )
-            st.altair_chart(chart_pox.properties(height=280), use_container_width=True)
-
-# End of script
+try:
+    cfg_hash = hashlib.sha256(CFG_PATH.read_bytes()).hexdigest()[:12]
+except OSError:
+    cfg_hash = "n/a"
+st.markdown(
+    f'<div class="app-footer">Mineral Resources · Pueblo Viejo · v{APP_VERSION} · '
+    f'parameters {cfg.get("metadata", {}).get("generated_on", "")} ({cfg_hash}) · '
+    f'Developed by Julio César Solano Arroyo</div>',
+    unsafe_allow_html=True,
+)

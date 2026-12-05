@@ -1,9 +1,10 @@
 from __future__ import annotations
+
 from dataclasses import dataclass
 from typing import Any, Dict
 
-from .models_bcf import au_recovery_flotation_chain_fraction
 from .costs import total_cost_components_usd_per_t
+from .recovery import RecoveryOutputs, au_recovery
 
 
 @dataclass(frozen=True)
@@ -19,116 +20,75 @@ class BlockInputs:
 @dataclass(frozen=True)
 class BlockOutputs:
     au_gt_diluted: float
-    mp_mass_pull_pct: float
-    recF_pct: float
-    au_concentrate_gt: float
+    recovery: RecoveryOutputs
+    flo_fraction: float
     au_recovery_fraction: float
     revenue_usd_per_t: float
     total_cost_usd_per_t: float
     block_value_usd_per_t: float
     cost_breakdown: Dict[str, float]
-    route_used: str  # auditable
+    route_used: str
 
 
 def dilute(grade: float, dilution_pct: float) -> float:
     return float(grade) / (1.0 + float(dilution_pct) / 100.0)
 
 
-def revenue_au_reserve_usd_per_t(cfg: Dict[str, Any], au_gt_dil: float, au_recovery_fraction: float) -> float:
-    econ = cfg["economic_parameters"]
-    AUP1 = float(econ["metal_prices"]["AUP1_usd_per_oz_reserve"])
-    RAU1 = float(econ["refining_transport_costs"]["RAU1_usd_per_oz"])
-    RYT = float(econ["royalties"]["RYT_fraction_of_net_price"])
-    Gr_Oz = float(econ["unit_conversions"]["Gr_Oz_g_per_oz"])
-
-    net_price = (AUP1 - RAU1)
-    net_after_royalty = net_price - (net_price * RYT)
-    return (au_gt_dil / Gr_Oz) * au_recovery_fraction * net_after_royalty
+def route_label(flo_fraction: float) -> str:
+    f = float(flo_fraction)
+    if f >= 1.0:
+        return "FLO 100%"
+    if f <= 0.0:
+        return "POX 100%"
+    return f"COMBINED (FLO {f:.2%} / POX {1.0 - f:.2%})"
 
 
-def _blend_costs(costs_a: Dict[str, float], costs_b: Dict[str, float], w_a: float) -> Dict[str, float]:
-    """
-    Linear blend of two cost breakdown dicts by matching keys.
-    Assumes both dicts share the same keys (including 'TotalCost').
-    """
-    w_a = float(w_a)
-    w_b = 1.0 - w_a
-    keys = set(costs_a.keys()) | set(costs_b.keys())
-    out: Dict[str, float] = {}
-    for k in keys:
-        va = float(costs_a.get(k, 0.0))
-        vb = float(costs_b.get(k, 0.0))
-        out[k] = w_a * va + w_b * vb
-    return out
+def revenue_au_usd_per_t(cfg: Dict[str, Any], au_gt: float, recovery: float, au_price: float) -> float:
+    """Net revenue: (price - selling cost) less royalty on that net, per recovered oz."""
+    e = cfg["economic_parameters"]
+    sell = float(e["selling_cost_usd_per_oz"])
+    ryt = float(e["royalty_fraction"])
+    g_oz = float(e["unit_conversions"]["g_per_oz"])
+    net = (float(au_price) - sell) * (1.0 - ryt)
+    return float(au_gt) / g_oz * float(recovery) * net
 
 
 def compute_block_value(
     cfg: Dict[str, Any],
-    rocktype_code: str,
+    mettype: str,
     block: BlockInputs,
-    route: str = "FLO",
-    combined_flo_fraction: float = 0.60,  # 60% FLO / 40% POX
+    au_price: float,
+    method: str = "ltp2026",
+    flo_fraction: float = 1.0,
+    direct_pox_grade_basis: str | None = None,
 ) -> BlockOutputs:
+    """Block value for a feed split: flo_fraction to flotation, the rest direct to POX.
+
+    flo_fraction = 1 -> FLO route, 0 -> POX route; in between, recoveries and
+    costs are blended linearly.
     """
-    Computes block value for a given route:
-      - FLO: uses aurec_flo_fraction + FLO cost stack
-      - POX: uses aurec_pox_fraction + POX cost stack
-      - COMBINED: blends FLO and POX (default 60% FLO / 40% POX)
-        * Recovery: linear blend of route recoveries
-        * Costs: linear blend of route cost breakdowns
-    """
-    route_norm = str(route).upper().strip()
-    if route_norm not in {"FLO", "POX", "COMBINED"}:
-        raise ValueError("route must be 'FLO', 'POX', or 'COMBINED'")
+    f = float(flo_fraction)
+    if not 0.0 <= f <= 1.0:
+        raise ValueError("flo_fraction must be between 0 and 1")
 
     au_dil = dilute(block.au_gt, block.dilution_pct)
+    rec = au_recovery(cfg, method, mettype, au_dil, block.s_total_pct, block.s2_pct, direct_pox_grade_basis)
+    au_rec = f * rec.aurec_flo_fraction + (1.0 - f) * rec.aurec_pox_fraction
 
-    # Compute chain outputs (provides both aurec_flo_fraction and aurec_pox_fraction)
-    rec = au_recovery_flotation_chain_fraction(
-        cfg,
-        rocktype_code=rocktype_code,
-        au_gt_diluted=au_dil,
-        s2_pct=block.s2_pct,
-    )
+    c_flo = total_cost_components_usd_per_t(cfg, "FLO", block.s_total_pct)
+    c_pox = total_cost_components_usd_per_t(cfg, "POX", block.s_total_pct)
+    costs = {k: f * c_flo[k] + (1.0 - f) * c_pox[k] for k in c_flo}
 
-    if route_norm == "FLO":
-        au_rec = rec.aurec_flo_fraction
-        costs = total_cost_components_usd_per_t(cfg, route="FLO", total_s_pct=block.s_total_pct)
-
-    elif route_norm == "POX":
-        au_rec = rec.aurec_pox_fraction
-        costs = total_cost_components_usd_per_t(cfg, route="POX", total_s_pct=block.s_total_pct)
-
-    else:
-        w_flo = float(combined_flo_fraction)
-        if not (0.0 <= w_flo <= 1.0):
-            raise ValueError("combined_flo_fraction must be between 0 and 1")
-
-        # Linear blend of recovery and costs
-        au_rec = w_flo * rec.aurec_flo_fraction + (1.0 - w_flo) * rec.aurec_pox_fraction
-
-        costs_flo = total_cost_components_usd_per_t(cfg, route="FLO", total_s_pct=block.s_total_pct)
-        costs_pox = total_cost_components_usd_per_t(cfg, route="POX", total_s_pct=block.s_total_pct)
-        costs = _blend_costs(costs_flo, costs_pox, w_a=w_flo)
-
-        # Make the blended route auditable in outputs
-        route_norm = f"COMBINED (FLO {w_flo:.0%} / POX {1.0 - w_flo:.0%})"
-
-    rev = revenue_au_reserve_usd_per_t(cfg, au_dil, au_rec)
-    total_cost = float(costs.get("TotalCost", 0.0))
-
-    # Excel sign convention: TotalCost is typically negative; BV = Revenue + TotalCost
-    bv = rev + total_cost
-
+    rev = revenue_au_usd_per_t(cfg, au_dil, au_rec, au_price)
+    total = costs["TotalCost"]
     return BlockOutputs(
         au_gt_diluted=au_dil,
-        mp_mass_pull_pct=rec.mp_mass_pull_pct,
-        recF_pct=rec.recF_pct,
-        au_concentrate_gt=rec.au_concentrate_gt,
+        recovery=rec,
+        flo_fraction=f,
         au_recovery_fraction=au_rec,
         revenue_usd_per_t=rev,
-        total_cost_usd_per_t=total_cost,
-        block_value_usd_per_t=bv,
+        total_cost_usd_per_t=total,
+        block_value_usd_per_t=rev + total,
         cost_breakdown=costs,
-        route_used=route_norm,
+        route_used=route_label(f),
     )

@@ -8,7 +8,7 @@ venv/
 .env
 
 # Streamlit
-.streamlit/
+.streamlit/secrets.toml
 
 # OS / IDE
 .DS_Store
@@ -31,3 +31,6 @@ dist/
 *.docx
 *.doc
 *.xls
+
+# Local-only traceability (not published)
+local/

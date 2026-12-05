@@ -358,6 +358,11 @@ with tab_sens:
 with tab_method:
     t = cfg["metallurgical_models"]["recovery_table"]
     fl = cfg["metallurgical_models"]["flotation"]
+    px = cfg["metallurgical_models"]["pox"]
+    mp = fl["mass_pull"]
+    red = methods["ltp2026"]["flotation_reduction_pts"]
+    lo, mg = t["au_low_max_gt"], t["au_medium_max_gt"]
+    s1, s2b = t["s_bin_1_max_pct"], t["s_bin_2_max_pct"]
     st.markdown(
         f"""
 **Break-even condition.** The cut-off is the Au grade at which block value is zero, with Ag set to 0 g/t:
@@ -372,18 +377,53 @@ sustaining capital. Annual fixed costs are spread over {cfg['processing']['throu
 {fl['tails_recovery_fraction']:.0%}) and the remainder goes to direct POX. Recoveries and costs are weighted by
 that share.
 
-**Recovery models.**
-- *{methods['ltp2026']['label']}*: below {t['au_medium_max_gt']} g/t Au, recoveries are set by grade and sulphur bins
-  (Total S < {t['s_bin_1_max_pct']} %, {t['s_bin_1_max_pct']}–{t['s_bin_2_max_pct']} %, ≥ {t['s_bin_2_max_pct']} %);
-  above it, the flotation recovery formula applies.
-- *{methods['continuous']['label']}*: flotation recovery formula over the full grade range.
-
 **Solution.** The lowest grade with a sign change in block value is bracketed and solved with Brent's
 method or bisection.
 
 Results are planning scenarios and do not replace the approved cut-off grades.
 """
     )
+
+    st.markdown("#### Recovery models")
+    st.markdown(
+        f"""
+Au recovery is built from three pieces, all per MetType:
+
+- **Flotation recovery to concentrate** (%): `recF = S2·Fa + (S2/Au)·Fb + Fc/Au + Fd − reduction`
+- **Mass pull** (%): `MP = {mp['slope']}·S2 + {mp['intercept']}`; concentrate grade = Au × recF / MP.
+- **POX recovery** (%): `{px['intercept_pct']} + {px['slope_pct_per_gt']}·grade` for grade ≤ {px['grade_limit_gt']} g/t,
+  otherwise {px['max_pct']}.
+
+The flotation route recovers `recF × POX(concentrate grade) + (1 − recF) × {fl['tails_recovery_fraction']}`
+(flotation tails). The direct-POX route recovers `POX(head grade)`.
+
+**{methods['ltp2026']['label']}** (default)
+
+| In-situ Au (g/t) | Flotation recovery | POX recovery |
+|---|---|---|
+| < {lo} | Table, by Total S bin: L1 (S < {s1} %), L2 ({s1}–{s2b} %), L3 (≥ {s2b} %); minus {red} pts | Table, same bin |
+| {lo} – {mg} | Table, bin MG (no S dependence); minus {red} pts | Table, bin MG |
+| ≥ {mg} | Formula with reduction = {red} pts | POX curve |
+
+Inside each bin the recovery is constant, so block value changes in steps. At {lo} and {mg} g/t the
+recovery jumps from one bin to the next (or to the formula).
+
+**{methods['continuous']['label']}**
+
+Formula and POX curve over the full grade range, with no table and no reduction. Recovery varies
+smoothly with grade.
+"""
+    )
+
+    with st.expander("Recovery parameters by MetType"):
+        st.caption("Flotation formula constants")
+        st.dataframe(pd.DataFrame(fl["constants_by_mettype"]).T, width="stretch")
+        st.caption(f"Tabulated recoveries (%): flotation to concentrate (before the {red} pt reduction) / POX")
+        rows = {
+            b: {m: f"{v[0] * 100:.1f} / {v[1] * 100:.1f}" for m, v in t[b].items()}
+            for b in ("L1", "L2", "L3", "MG")
+        }
+        st.dataframe(pd.DataFrame(rows).T, width="stretch")
 
 # =============================================================================
 # Footer

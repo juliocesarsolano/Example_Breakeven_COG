@@ -13,13 +13,42 @@ Revenue = Au / 31.1034768 × Recovery × (Price − Selling cost) × (1 − Roya
 ## Inputs (2026 update)
 
 - **Prices**: reserve 2000 USD/oz, resource 2500 USD/oz (editable in the app).
-- **Recoveries**, two selectable models:
-  - **LTP 2026 - binned recoveries**: flotation formula − 3.5 pts; for in-situ
-    Au < 2.2 g/t, fixed recoveries by bin (L1/L2/L3 by Total S for Au < 1.64 g/t,
-    MG for 1.64–2.2 g/t).
-  - **Continuous recovery formula**: flotation formula over the full grade range,
-    without reduction or bins.
+- **Recoveries**: two selectable models; see [Recovery models](#recovery-models).
 - All parameters are kept in `config/cutoff_params.yml`.
+
+## Recovery models
+
+Au recovery is built from three pieces, all per MetType (mobs, mnbs, movc, mnvc, mnsp):
+
+- **Flotation recovery to concentrate** (%):
+  recF = S2·Fa + (S2/Au)·Fb + Fc/Au + Fd − reduction
+- **Mass pull** (%): MP = 1.4·S2 + 45; concentrate grade = Au × recF / MP.
+- **POX recovery** (%): 87 + 0.9·grade for grade ≤ 3.33 g/t, otherwise 90.
+
+The flotation route recovers recF × POX(concentrate grade) + (1 − recF) × 0.34
+(flotation tails). The direct-POX route recovers POX(head grade).
+
+### LTP 2026 - binned recoveries (default)
+
+| In-situ Au (g/t) | Flotation recovery | POX recovery |
+|---|---|---|
+| < 1.64 | Table, by Total S bin: L1 (S < 7.0 %), L2 (7.0–8.5 %), L3 (≥ 8.5 %); minus 3.5 pts | Table, same bin |
+| 1.64 – 2.2 | Table, bin MG (no S dependence); minus 3.5 pts | Table, bin MG |
+| ≥ 2.2 | Formula with reduction = 3.5 pts | POX curve |
+
+Inside each bin the recovery is constant, so BV changes in steps. At 1.64 and
+2.2 g/t the recovery jumps from one bin to the next (or to the formula).
+
+### Continuous recovery formula
+
+Formula and POX curve over the full grade range, with no table and no reduction
+(reduction = 0). Recovery varies smoothly with grade.
+
+### Choosing a model
+
+The app opens with **LTP 2026 - binned recoveries**; the selector is in the sidebar
+under *Processing*. The default is the first entry of `metallurgical_models.methods`
+in the YAML file.
 
 ## Cost stack (USD/t ore)
 
